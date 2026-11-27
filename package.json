@@ -1,0 +1,18 @@
+{
+  "name": "treehole-bot",
+  "version": "1.0.0",
+  "description": "Treehole-bot 遊戲公會報團、身分登記與雙軌 @ 私訊機器人（終極防護旗艦版）",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.3",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "firebase-admin": "^12.5.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
