@@ -27,6 +27,9 @@ module.exports = {
           customId.startsWith('raid_signup:') ||
           customId.startsWith('raid_leave:') ||
           customId.startsWith('raid_promote:') ||
+          customId.startsWith('raid_toggle:') ||
+          customId.startsWith('raid_page:') ||
+          customId.startsWith('raid_admit_dm:') ||
           customId.startsWith('raid_rollcall:') ||
           customId.startsWith('raid_kick:') ||
           customId.startsWith('raid_notify:') ||
@@ -46,10 +49,7 @@ module.exports = {
           return;
         }
 
-        if (
-          customId.startsWith('raid_promote_select:') ||
-          customId.startsWith('raid_kick_select:')
-        ) {
+        if (customId.startsWith('raid_kick_select:')) {
           await raidHandler.handleStringSelectMenu(interaction, client);
           return;
         }
