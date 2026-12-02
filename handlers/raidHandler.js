@@ -15,6 +15,8 @@ const { LIMITS } = require('../config/constants');
 const { sanitizeData } = require('../utils/firestoreHelper');
 const { resolveGuildAndMember, safeSendDM, sleep } = require('../utils/discordHelper');
 
+const CHECKLIST_PAGE_SIZE = 8; // 每頁顯示 8 位成員（4 排 × 2 顆按鈕，第 5 排保留給分頁與通知按鈕）
+
 /**
  * 格式化單筆成員顯示文字
  */
@@ -25,7 +27,7 @@ function formatPlayerLine(player, icon, index) {
 }
 
 /**
- * 渲染報團面板 Embed 與按鈕（共 3 排 ActionRow，符合上限 5 排規範）
+ * 渲染主頻道的報團面板 Embed 與按鈕（共 3 排 ActionRow，符合上限 5 排規範）
  */
 function buildRaidMessagePayload(raidId, raidData) {
   const isClosed = raidData.status === 'closed';
@@ -70,7 +72,7 @@ function buildRaidMessagePayload(raidId, raidData) {
       .setStyle(ButtonStyle.Secondary)
   );
 
-  // 第 2 排：團長編組管理（打O錄取、點名填資料、移除人員）
+  // 第 2 排：團長編組管理（單人打O錄取、點名填資料、移除人員）
   const rosterManageRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`raid_promote:${raidId}:${raidData.leaderId}`)
@@ -101,6 +103,90 @@ function buildRaidMessagePayload(raidId, raidData) {
   return {
     embeds: [embed],
     components: [playerRow, rosterManageRow, leaderActionRow]
+  };
+}
+
+/**
+ * 渲染團長專屬「單人逐一點選打勾（⬜ / ⭕）」控制台（嚴格限制最多 5 排 ActionRow）
+ */
+function buildPromoteChecklistPayload(raidId, raidData, page = 0, alertText = '') {
+  const mainList = Array.isArray(raidData.mainList) ? raidData.mainList : [];
+  const waitlist = Array.isArray(raidData.waitlist) ? raidData.waitlist : [];
+
+  const allApplicants = [
+    ...mainList.map(p => ({ ...p, isMain: true })),
+    ...waitlist.map(p => ({ ...p, isMain: false }))
+  ];
+
+  const totalPages = Math.max(1, Math.ceil(allApplicants.length / CHECKLIST_PAGE_SIZE));
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+  const startIdx = safePage * CHECKLIST_PAGE_SIZE;
+  const pageItems = allApplicants.slice(startIdx, startIdx + CHECKLIST_PAGE_SIZE);
+
+  const listPreview = pageItems.map((p, idx) => {
+    const num = startIdx + idx + 1;
+    const statusBadge = p.isMain ? '⭕ **[正取]**' : '⬜ **[備取]**';
+    const noteStr = p.note ? ` (${p.note})` : '';
+    return `\`${num}.\` ${statusBadge} <@${p.userId}> — **${p.roleInfo || '未填寫'}**${noteStr}`;
+  }).join('\n');
+
+  const headerLines = [
+    alertText ? `> ${alertText}\n` : '',
+    `⭕ **正取點選控制台**（目前正取：**${mainList.length} / ${raidData.capacity}** 人，第 ${safePage + 1}/${totalPages} 頁）`,
+    '點擊下方個人按鈕即可**單獨切換「⭕ 錄取正取 / ⬜ 退回備取」**：\n',
+    listPreview || '（目前尚無任何報名人員）'
+  ].filter(Boolean).join('\n');
+
+  const rows = [];
+
+  // 每排最多放 2 顆個人按鈕，最多 4 排（共 8 人），確保手機版按鈕文字清楚好點選
+  for (let i = 0; i < pageItems.length; i += 2) {
+    const row = new ActionRowBuilder();
+    const chunk = pageItems.slice(i, i + 2);
+
+    for (const person of chunk) {
+      const prefix = person.isMain ? '⭕' : '⬜';
+      const shortRole = (person.roleInfo || '未填寫').substring(0, 18);
+      row.addComponents(
+        new ButtonBuilder()
+          .setCustomId(`raid_toggle:${raidId}:${person.userId}:${safePage}`)
+          .setLabel(`${prefix} ${shortRole}`.substring(0, 80))
+          .setStyle(person.isMain ? ButtonStyle.Success : ButtonStyle.Secondary)
+      );
+    }
+    rows.push(row);
+  }
+
+  // 第 5 排：分頁切換與「一鍵私訊通知已錄取正取人員」按鈕
+  const controlRow = new ActionRowBuilder();
+  if (totalPages > 1) {
+    controlRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`raid_page:${raidId}:${safePage - 1}`)
+        .setLabel('◀️ 上一頁')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(safePage === 0),
+      new ButtonBuilder()
+        .setCustomId(`raid_page:${raidId}:${safePage + 1}`)
+        .setLabel('▶️ 下一頁')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(safePage >= totalPages - 1)
+    );
+  }
+
+  controlRow.addComponents(
+    new ButtonBuilder()
+      .setCustomId(`raid_admit_dm:${raidId}`)
+      .setLabel('📩 私訊通知正取錄取')
+      .setStyle(ButtonStyle.Primary)
+      .setDisabled(mainList.length === 0)
+  );
+
+  rows.push(controlRow);
+
+  return {
+    content: headerLines,
+    components: rows
   };
 }
 
@@ -150,7 +236,6 @@ async function handleButton(interaction, client) {
   const parts = interaction.customId.split(':');
   const action = parts[0];
   const raidId = parts[1];
-  const leaderId = parts[2];
 
   // 1. 玩家點擊「📝 登記報名」-> 直接彈出乾淨表單填寫資料（送出後進入備取）
   if (action === 'raid_signup') {
@@ -161,6 +246,7 @@ async function handleButton(interaction, client) {
 
   // 2. 團長點擊「📢 通知團員集合」-> 直接彈出集合頻道輸入表單
   if (action === 'raid_notify') {
+    const leaderId = parts[2];
     if (!hasLeaderPermission(interaction, leaderId)) {
       return interaction.reply({
         content: '❌ 僅限本團團長或管理員可發送集合通知。',
@@ -189,6 +275,7 @@ async function handleButton(interaction, client) {
 
   // 3. 團長點擊「📋 團長點名」-> 選擇 1 位成員後接續彈出資料表單
   if (action === 'raid_rollcall') {
+    const leaderId = parts[2];
     if (!hasLeaderPermission(interaction, leaderId)) {
       return interaction.reply({
         content: '❌ 僅限本團團長或管理員可使用點名功能。',
@@ -211,7 +298,91 @@ async function handleButton(interaction, client) {
     });
   }
 
-  // 以下按鈕不直接彈出 Modal，第一時間 deferReply
+  // 4. 單人打勾切換按鈕 (`raid_toggle:<raidId>:<targetUserId>:<page>`) -> 原地更新私人控制台
+  if (action === 'raid_toggle') {
+    await interaction.deferUpdate();
+    const targetUserId = parts[2];
+    const currentPage = parseInt(parts[3], 10) || 0;
+    const raidRef = client.db.collection('raids').doc(raidId);
+
+    const txResult = await client.db.runTransaction(async (tx) => {
+      const snap = await tx.get(raidRef);
+      if (!snap.exists) throw new Error('RAID_NOT_FOUND');
+
+      const data = snap.data();
+      if (data.status === 'closed') throw new Error('RAID_CLOSED');
+
+      let mainList = Array.isArray(data.mainList) ? [...data.mainList] : [];
+      let waitlist = Array.isArray(data.waitlist) ? [...data.waitlist] : [];
+
+      const inMainIdx = mainList.findIndex(p => p.userId === targetUserId);
+      const inWaitIdx = waitlist.findIndex(p => p.userId === targetUserId);
+
+      let alertText = '';
+
+      if (inWaitIdx !== -1) {
+        // 備取 -> 單獨打勾錄取為正取
+        if (mainList.length >= data.capacity) {
+          return {
+            updatedData: data,
+            alertText: `⚠️ 正取人數已達上限（**${data.capacity}** 人）！若要改錄取此人，請先點擊其他綠色「⭕」成員取消打勾。`,
+            changed: false
+          };
+        }
+        const [player] = waitlist.splice(inWaitIdx, 1);
+        mainList.push(player);
+        alertText = `⭕ 已單獨錄取 <@${targetUserId}>（**${player.roleInfo}**）為正取！`;
+      } else if (inMainIdx !== -1) {
+        // 正取 -> 取消打勾退回備取
+        const [player] = mainList.splice(inMainIdx, 1);
+        waitlist.push(player);
+        alertText = `⬜ 已將 <@${targetUserId}>（**${player.roleInfo}**）取消打勾並退回備取。`;
+      } else {
+        alertText = '⚠️ 該成員已不在報名名單中。';
+        return { updatedData: data, alertText, changed: false };
+      }
+
+      tx.update(raidRef, sanitizeData({ mainList, waitlist }));
+      return {
+        updatedData: { ...data, mainList, waitlist },
+        alertText,
+        changed: true
+      };
+    }).catch(err => ({ error: err.message }));
+
+    if (txResult.error === 'RAID_NOT_FOUND') {
+      return interaction.editReply({ content: '❌ 找不到此報團資料。', components: [] });
+    }
+    if (txResult.error === 'RAID_CLOSED') {
+      return interaction.editReply({ content: '🔒 此團已經結束開團。', components: [] });
+    }
+
+    if (txResult.changed) {
+      await updateRaidPanelMessage(client, raidId, txResult.updatedData);
+    }
+
+    const nextConsole = buildPromoteChecklistPayload(
+      raidId,
+      txResult.updatedData,
+      currentPage,
+      txResult.alertText
+    );
+    return interaction.editReply(nextConsole);
+  }
+
+  // 5. 控制台分頁切換 (`raid_page:<raidId>:<targetPage>`) -> 原地翻頁
+  if (action === 'raid_page') {
+    await interaction.deferUpdate();
+    const targetPage = parseInt(parts[2], 10) || 0;
+    const raidSnap = await client.db.collection('raids').doc(raidId).get();
+    if (!raidSnap.exists) {
+      return interaction.editReply({ content: '❌ 找不到此報團資料。', components: [] });
+    }
+    const nextConsole = buildPromoteChecklistPayload(raidId, raidSnap.data(), targetPage);
+    return interaction.editReply(nextConsole);
+  }
+
+  // 以下按鈕皆開啟新的私人提示訊息，第一時間 deferReply
   await interaction.deferReply({ ephemeral: true });
 
   const raidRef = client.db.collection('raids').doc(raidId);
@@ -222,7 +393,59 @@ async function handleButton(interaction, client) {
 
   const raidData = raidSnap.data();
 
-  // 4. 玩家點擊「❌ 取消報名」（手動審核制下，取消不自動遞補，由團長決定替補人選）
+  // 6. 團長點擊「⭕ 錄取正取」-> 開啟每人獨立打勾按鈕控制台
+  if (action === 'raid_promote') {
+    if (!hasLeaderPermission(interaction, raidData.leaderId)) {
+      return interaction.editReply({ content: '❌ 僅限本團團長或管理員可錄取正取人員。' });
+    }
+    if (raidData.status === 'closed') {
+      return interaction.editReply({ content: '🔒 此團已經結束開團。' });
+    }
+
+    const totalCount = (raidData.mainList?.length || 0) + (raidData.waitlist?.length || 0);
+    if (totalCount === 0) {
+      return interaction.editReply({ content: '⚠️ 目前尚無任何成員報名，無法進行錄取。' });
+    }
+
+    const consolePayload = buildPromoteChecklistPayload(raidId, raidData, 0);
+    return interaction.editReply(consolePayload);
+  }
+
+  // 7. 團長點擊控制台內的「📩 私訊通知正取錄取」
+  if (action === 'raid_admit_dm') {
+    if (!hasLeaderPermission(interaction, raidData.leaderId)) {
+      return interaction.editReply({ content: '❌ 僅限本團團長或管理員可發送錄取通知。' });
+    }
+
+    const mainList = Array.isArray(raidData.mainList) ? raidData.mainList : [];
+    if (mainList.length === 0) {
+      return interaction.editReply({ content: '⚠️ 目前尚未打勾錄取任何正取成員。' });
+    }
+
+    const guildId = interaction.guildId || process.env.GUILD_ID;
+    const jumpUrl = `https://discord.com/channels/${guildId}/${raidData.channelId}/${raidData.messageId}`;
+
+    let successCount = 0;
+    for (const p of mainList) {
+      const { member } = await resolveGuildAndMember(client, p.userId);
+      const sent = await safeSendDM(member, {
+        content:
+          `⭕ **正取錄取通知！**\n` +
+          `團長 <@${raidData.leaderId}> 已將您錄取為 **「${raidData.title}」** 的 **正取團員**！\n` +
+          `• **出團時間**：${raidData.time}\n` +
+          `• **登記資料**：${p.roleInfo || '無'}\n` +
+          `👉 **[點此查看報團面板](${jumpUrl})**`
+      });
+      if (sent) successCount++;
+      if (mainList.length > 1) await sleep(LIMITS.DM_BATCH_DELAY_MS);
+    }
+
+    return interaction.editReply({
+      content: `📩 已發送正取錄取私訊！（成功送達 **${successCount} / ${mainList.length}** 位正取團員）`
+    });
+  }
+
+  // 8. 玩家點擊「❌ 取消報名」
   if (action === 'raid_leave') {
     if (raidData.status === 'closed') {
       return interaction.editReply({ content: '🔒 此團已經結束開團。' });
@@ -259,57 +482,7 @@ async function handleButton(interaction, client) {
     return interaction.editReply({ content: '✅ 已為您取消本次報團登記。' });
   }
 
-  // 5. 團長點擊「⭕ 錄取正取」-> 顯示備取名單供團長打 ⭕ 錄取
-  if (action === 'raid_promote') {
-    if (!hasLeaderPermission(interaction, raidData.leaderId)) {
-      return interaction.editReply({ content: '❌ 僅限本團團長或管理員可錄取正取人員。' });
-    }
-    if (raidData.status === 'closed') {
-      return interaction.editReply({ content: '🔒 此團已經結束開團。' });
-    }
-
-    const mainList = Array.isArray(raidData.mainList) ? raidData.mainList : [];
-    const waitlist = Array.isArray(raidData.waitlist) ? raidData.waitlist : [];
-    const remainingSlots = raidData.capacity - mainList.length;
-
-    if (waitlist.length === 0) {
-      return interaction.editReply({ content: '⚠️ 目前備取名單中沒有人員可錄取。' });
-    }
-
-    if (remainingSlots <= 0) {
-      return interaction.editReply({
-        content: `⚠️ 正取名單已額滿（**${mainList.length}/${raidData.capacity}** 人）！若需換人，請先點擊 **「🗑️ 移除人員」** 清出空位。`
-      });
-    }
-
-    const candidates = waitlist.slice(0, LIMITS.SELECT_MENU_MAX);
-    const options = candidates.map((p, idx) => {
-      const labelText = `${idx + 1}. ${p.roleInfo || p.userId}`.substring(0, LIMITS.TITLE_MAX);
-      const descText = p.note ? `等級/備註：${p.note}` : '備取登記成員';
-      return {
-        label: labelText,
-        value: p.userId,
-        description: descText.substring(0, LIMITS.TITLE_MAX)
-      };
-    });
-
-    const maxPick = Math.min(options.length, remainingSlots);
-    const promoteMenu = new ActionRowBuilder().addComponents(
-      new StringSelectMenuBuilder()
-        .setCustomId(`raid_promote_select:${raidId}`)
-        .setPlaceholder(`請勾選要錄取為正取的成員（剩餘 ${remainingSlots} 個正取名額）`)
-        .setMinValues(1)
-        .setMaxValues(maxPick)
-        .addOptions(options)
-    );
-
-    return interaction.editReply({
-      content: `⭕ **錄取正取（目前正取 ${mainList.length}/${raidData.capacity} 人，尚餘 ${remainingSlots} 名額）**：\n請從下方備取名單勾選要錄取的成員：`,
-      components: [promoteMenu]
-    });
-  }
-
-  // 6. 團長點擊「🗑️ 移除人員」-> 列出正取與備取所有成員供團長刪除
+  // 9. 團長點擊「🗑️ 移除人員」
   if (action === 'raid_kick') {
     if (!hasLeaderPermission(interaction, raidData.leaderId)) {
       return interaction.editReply({ content: '❌ 僅限本團團長或管理員可移除人員。' });
@@ -351,7 +524,7 @@ async function handleButton(interaction, client) {
     });
   }
 
-  // 7. 團長點擊「🔒 結束開團」
+  // 10. 團長點擊「🔒 結束開團」
   if (action === 'raid_close') {
     if (!hasLeaderPermission(interaction, raidData.leaderId)) {
       return interaction.editReply({ content: '❌ 僅限本團團長或管理員可結束開團。' });
@@ -396,7 +569,7 @@ async function handleUserSelectMenu(interaction) {
 }
 
 /**
- * 處理「⭕ 錄取正取」與「🗑️ 移除人員」下拉選單送出 (StringSelectMenu)
+ * 處理「🗑️ 移除人員」下拉選單送出 (StringSelectMenu)
  */
 async function handleStringSelectMenu(interaction, client) {
   await interaction.deferUpdate();
@@ -405,69 +578,6 @@ async function handleStringSelectMenu(interaction, client) {
   const selectedIds = new Set(interaction.values);
   const raidRef = client.db.collection('raids').doc(raidId);
 
-  // A. 團長打 ⭕ 錄取正取
-  if (action === 'raid_promote_select') {
-    const result = await client.db.runTransaction(async (tx) => {
-      const snap = await tx.get(raidRef);
-      if (!snap.exists) throw new Error('RAID_NOT_FOUND');
-
-      const data = snap.data();
-      if (data.status === 'closed') throw new Error('RAID_CLOSED');
-
-      const mainList = Array.isArray(data.mainList) ? [...data.mainList] : [];
-      const remainingWaitlist = [];
-      const promotedPlayers = [];
-
-      for (const player of (data.waitlist || [])) {
-        if (selectedIds.has(player.userId) && mainList.length < data.capacity) {
-          mainList.push(player);
-          promotedPlayers.push(player);
-        } else {
-          remainingWaitlist.push(player);
-        }
-      }
-
-      tx.update(raidRef, sanitizeData({ mainList, waitlist: remainingWaitlist }));
-      return {
-        updatedData: { ...data, mainList, waitlist: remainingWaitlist },
-        promotedPlayers
-      };
-    }).catch(err => ({ error: err.message }));
-
-    if (result.error) {
-      return interaction.editReply({ content: '❌ 操作失敗，報團可能已關閉或不存在。', components: [] });
-    }
-
-    const { updatedData, promotedPlayers } = result;
-    await updateRaidPanelMessage(client, raidId, updatedData);
-
-    // 私訊通知被團長錄取為正取的成員
-    const guildId = interaction.guildId || process.env.GUILD_ID;
-    const jumpUrl = `https://discord.com/channels/${guildId}/${updatedData.channelId}/${updatedData.messageId}`;
-
-    for (const p of promotedPlayers) {
-      const { member } = await resolveGuildAndMember(client, p.userId);
-      await safeSendDM(member, {
-        content:
-          `⭕ **正取錄取通知！**\n` +
-          `團長 <@${updatedData.leaderId}> 已將您錄取為 **「${updatedData.title}」** 的 **正取團員**！\n` +
-          `• **出團時間**：${updatedData.time}\n` +
-          `• **登記資料**：${p.roleInfo || '無'}\n` +
-          `👉 **[點此查看報團面板](${jumpUrl})**`
-      });
-      if (promotedPlayers.length > 1) await sleep(LIMITS.DM_BATCH_DELAY_MS);
-    }
-
-    const mentions = promotedPlayers.map(p => `<@${p.userId}>`).join('、');
-    return interaction.editReply({
-      content: promotedPlayers.length > 0
-        ? `⭕ **已錄取正取**：${mentions}（已同步私訊通知錄取結果）`
-        : '⚠️ 沒有成員被移入正取（可能正取人數已達上限）。',
-      components: []
-    });
-  }
-
-  // B. 團長移除人員
   if (action === 'raid_kick_select') {
     const result = await client.db.runTransaction(async (tx) => {
       const snap = await tx.get(raidRef);
@@ -571,11 +681,9 @@ async function handleModalSubmit(interaction, client) {
       let statusType = 'waitlist';
 
       if (mainIdx !== -1) {
-        // 已是正取成員，原地更新職業等級資料
         mainList[mainIdx] = entry;
         statusType = 'main_updated';
       } else {
-        // 進入或更新備取名單
         waitlist = waitlist.filter(p => p.userId !== interaction.user.id);
         waitlist.push(entry);
         statusType = 'waitlist';
@@ -599,7 +707,7 @@ async function handleModalSubmit(interaction, client) {
 
     const replyMsg = txResult.statusType === 'main_updated'
       ? `✅ 已為您更新正取登記資料（**${roleInfo}**）。`
-      : `⏳ **登記完成！** 您已列入 **備取名單**（登記資料：**${roleInfo}**），待團長打 ⭕ 錄取後將私訊通知您！`;
+      : `⏳ **登記完成！** 您已列入 **備取名單**（登記資料：**${roleInfo}**），待團長打 ⭕ 錄取！`;
 
     return interaction.editReply({ content: replyMsg });
   }
