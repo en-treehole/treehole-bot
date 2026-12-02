@@ -24,10 +24,11 @@ module.exports = {
         }
 
         if (
-          customId.startsWith('raid_join:') ||
-          customId.startsWith('raid_waitlist:') ||
+          customId.startsWith('raid_signup:') ||
           customId.startsWith('raid_leave:') ||
+          customId.startsWith('raid_promote:') ||
           customId.startsWith('raid_rollcall:') ||
+          customId.startsWith('raid_kick:') ||
           customId.startsWith('raid_notify:') ||
           customId.startsWith('raid_close:')
         ) {
@@ -44,9 +45,18 @@ module.exports = {
           await bossRoleHandler.handleSelectMenu(interaction, client);
           return;
         }
+
+        if (
+          customId.startsWith('raid_promote_select:') ||
+          customId.startsWith('raid_kick_select:')
+        ) {
+          await raidHandler.handleStringSelectMenu(interaction, client);
+          return;
+        }
       }
 
       // 4. 成員選擇選單路由 (UserSelectMenu - 團長點名專用)
+      // ⚠️ 注意：內部需直接彈出 Modal 填寫職業等級，因此路由器層級絕對不提前 defer
       if (interaction.isUserSelectMenu()) {
         const { customId } = interaction;
 
@@ -62,7 +72,8 @@ module.exports = {
 
         if (
           customId === 'raid_create_modal' ||
-          customId.startsWith('raid_join_modal:') ||
+          customId.startsWith('raid_signup_modal:') ||
+          customId.startsWith('raid_rollcall_modal:') ||
           customId.startsWith('raid_notify_modal:')
         ) {
           await raidHandler.handleModalSubmit(interaction, client);
