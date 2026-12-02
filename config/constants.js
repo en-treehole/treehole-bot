@@ -1,9 +1,14 @@
 /**
  * config/constants.js
- * 系統通用常數與 Discord API 安全上限設定
+ * 系統通用常數、基礎身分組與 Discord API 安全上限設定
  */
 
 module.exports = {
+  ROLES: {
+    // 成員選擇任一突襲王通知類別後，自動發放的「已登錄」身分組 ID
+    registered: '1575876351154462750'
+  },
+
   LIMITS: {
     SELECT_MENU_MAX: 25,
     TITLE_MAX: 100,
