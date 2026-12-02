@@ -13,10 +13,6 @@ const { resolveGuildAndMember } = require('../utils/discordHelper');
 
 /**
  * 產生突襲王通知多選下拉選單
- * @param {string} customId - 選單識別碼
- * @param {string} placeholder - 預設提示文字
- * @param {Set<string>} activeRoleIds - 玩家目前已擁有的身分組 ID 集合（用於預設打勾）
- * @param {boolean} allowEmpty - 是否允許全部取消勾選（minValues = 0）
  */
 function buildBossSelectRow(customId, placeholder, activeRoleIds = new Set(), allowEmpty = false) {
   const validBosses = bossRoles.slice(0, LIMITS.SELECT_MENU_MAX);
@@ -110,7 +106,7 @@ async function handleSelectMenu(interaction, client) {
   const allBossRoleIds = bossRoles.map(b => b.roleId);
   const selectedIds = new Set(interaction.values);
 
-  // 模式 A：從公開主面板直接勾選「新增」突襲王通知（不誤刪玩家原本已有的其他通知）
+  // 模式 A：從公開主面板直接勾選「新增」突襲王通知
   if (interaction.customId === 'boss_select_add') {
     const rolesToAdd = Array.from(selectedIds).filter(id => allBossRoleIds.includes(id));
 
@@ -120,7 +116,6 @@ async function handleSelectMenu(interaction, client) {
       });
     }
 
-    // 合併既有身分組與本次新增的身分組，計算最新完整清單
     const updatedActiveIds = new Set([
       ...getMemberActiveBosses(member).map(b => b.roleId),
       ...rolesToAdd
@@ -129,7 +124,6 @@ async function handleSelectMenu(interaction, client) {
       .filter(b => updatedActiveIds.has(b.roleId))
       .map(b => `${b.emoji ? `${b.emoji} ` : ''}**${b.name}**`);
 
-    // 同步記錄至 Firestore
     await client.db.collection('user_notifications').doc(interaction.user.id).set(
       sanitizeData({
         userId: interaction.user.id,
@@ -140,7 +134,6 @@ async function handleSelectMenu(interaction, client) {
       { merge: true }
     );
 
-    // 附上已預設打勾的個人管理選單，方便玩家需要時直接取消勾選
     const syncRow = buildBossSelectRow(
       'boss_select_sync',
       '如需取消特定通知，可直接在此取消勾選',
@@ -158,7 +151,7 @@ async function handleSelectMenu(interaction, client) {
     });
   }
 
-  // 模式 B：從個人管理選單進行「完整同步」（勾選的保留/新增，取消勾選的移除）
+  // 模式 B：從個人管理選單進行「完整同步」
   if (interaction.customId === 'boss_select_sync') {
     const rolesToAdd = allBossRoleIds.filter(id => selectedIds.has(id) && !member.roles.cache.has(id));
     const rolesToRemove = allBossRoleIds.filter(id => !selectedIds.has(id) && member.roles.cache.has(id));
@@ -210,7 +203,7 @@ async function handleButton(interaction, client) {
     return interaction.editReply({ content: '❌ 找不到您的伺服器成員資料。' });
   }
 
-  // 1. 「⚙️ 管理 / 取消已選通知」-> 彈出已預設勾選目前身分組的個人選單
+  // 1. 「⚙️ 管理 / 取消已選通知」
   if (interaction.customId === 'boss_btn_manage') {
     const activeBosses = getMemberActiveBosses(member);
     const activeIds = new Set(activeBosses.map(b => b.roleId));
@@ -233,7 +226,7 @@ async function handleButton(interaction, client) {
     });
   }
 
-  // 2. 「🔕 取消全部突襲王通知」-> 一鍵拔除所有突襲王身分組
+  // 2. 「🔕 取消全部突襲王通知」
   if (interaction.customId === 'boss_btn_clear') {
     const allBossRoleIds = bossRoles.map(b => b.roleId);
     const ownedBossRoleIds = allBossRoleIds.filter(id => member.roles.cache.has(id));
@@ -250,7 +243,7 @@ async function handleButton(interaction, client) {
       sanitizeData({
         userId: interaction.user.id,
         userTag: interaction.user.tag,
-        bossRoleIds: [],p
+        bossRoleIds: [],
         updatedAt: admin.firestore.FieldValue.serverTimestamp()
       }),
       { merge: true }
