@@ -27,6 +27,7 @@ module.exports = {
           customId.startsWith('raid_join:') ||
           customId.startsWith('raid_waitlist:') ||
           customId.startsWith('raid_leave:') ||
+          customId.startsWith('raid_rollcall:') ||
           customId.startsWith('raid_notify:') ||
           customId.startsWith('raid_close:')
         ) {
@@ -35,7 +36,7 @@ module.exports = {
         }
       }
 
-      // 3. 下拉選單路由 (StringSelectMenu)
+      // 3. 文字下拉選單路由 (StringSelectMenu)
       if (interaction.isStringSelectMenu()) {
         const { customId } = interaction;
 
@@ -45,11 +46,25 @@ module.exports = {
         }
       }
 
-      // 4. 表單送出路由 (ModalSubmit)
+      // 4. 成員選擇選單路由 (UserSelectMenu - 團長點名專用)
+      if (interaction.isUserSelectMenu()) {
+        const { customId } = interaction;
+
+        if (customId.startsWith('raid_rollcall_select:')) {
+          await raidHandler.handleUserSelectMenu(interaction, client);
+          return;
+        }
+      }
+
+      // 5. 表單送出路由 (ModalSubmit)
       if (interaction.isModalSubmit()) {
         const { customId } = interaction;
 
-        if (customId === 'raid_create_modal') {
+        if (
+          customId === 'raid_create_modal' ||
+          customId.startsWith('raid_join_modal:') ||
+          customId.startsWith('raid_notify_modal:')
+        ) {
           await raidHandler.handleModalSubmit(interaction, client);
           return;
         }
