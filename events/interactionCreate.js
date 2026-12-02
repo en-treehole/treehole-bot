@@ -32,6 +32,7 @@ module.exports = {
           customId.startsWith('raid_admit_dm:') ||
           customId.startsWith('raid_rollcall:') ||
           customId.startsWith('raid_kick:') ||
+          customId.startsWith('raid_edit:') ||
           customId.startsWith('raid_notify:') ||
           customId.startsWith('raid_close:')
         ) {
@@ -74,6 +75,7 @@ module.exports = {
           customId === 'raid_create_modal' ||
           customId.startsWith('raid_signup_modal:') ||
           customId.startsWith('raid_rollcall_modal:') ||
+          customId.startsWith('raid_edit_modal:') ||
           customId.startsWith('raid_notify_modal:')
         ) {
           await raidHandler.handleModalSubmit(interaction, client);
