@@ -60,7 +60,7 @@ function buildRaidMessagePayload(raidId, raidData) {
       { name: `✅ 正取名單 (${mainList.length}/${raidData.capacity})`, value: mainText, inline: false },
       { name: `⏳ 備取名單 (${waitlist.length})`, value: waitText, inline: false }
     )
-    .setFooter({ text: `團號：${raidId} ｜ 回覆卡片 @成員 角色/職業/等級 可直接入正取` })
+    .setFooter({ text: `團號：${raidId} ` })
     .setTimestamp();
 
   if (isClosed) {
