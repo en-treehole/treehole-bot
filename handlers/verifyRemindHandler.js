@@ -1,10 +1,13 @@
+const admin = require('firebase-admin');
 const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const { ROLES, LIMITS } = require('../config/constants');
+const { sanitizeData } = require('../utils/firestoreHelper');
 const { resolveGuildAndMember, safeSendDM, sleep } = require('../utils/discordHelper');
 
 /**
  * 處理「📣 發送未驗證成員提醒」表單送出
- * ⚠️ ModalSubmit 第一時間必須立即 deferReply
+ * 1. 篩選未持有「已驗證」身分組的成員並逐一私訊提醒
+ * 2. 將本次提醒執行紀錄寫入 Firestore (`verify_remind_logs`)
  */
 async function handleModalSubmit(interaction, client) {
   await interaction.deferReply({ ephemeral: true });
@@ -27,7 +30,7 @@ async function handleModalSubmit(interaction, client) {
   const verifyLocation = interaction.fields.getTextInputValue('verify_location')?.trim() || '';
   const customMessage = interaction.fields.getTextInputValue('verify_custom_msg')?.trim() || '';
 
-  // 2. 確保載入最新伺服器成員清單，篩選出「非機器人」且「未持有已驗證身分組」的成員
+  // 2. 拉取最新伺服器成員清單，篩選「非機器人」且「未持有已驗證身分組」的成員
   await guild.members.fetch().catch(err => {
     console.warn(`⚠️ [提醒驗證 - 成員清單拉取警告]: ${err.message}`);
   });
@@ -68,9 +71,9 @@ async function handleModalSubmit(interaction, client) {
     .setFooter({ text: `發送管理員：${actorMember.displayName}` })
     .setTimestamp();
 
-  // 4. 逐一發送私訊（含 350ms 節流防護與防阻擋捕捉）
+  // 4. 逐一發送私訊（含 350ms 節流防護）
   let successCount = 0;
-  const blockedUsers = [];
+  const blockedUserIds = [];
 
   for (let i = 0; i < unverifiedMembers.length; i++) {
     const targetMember = unverifiedMembers[i];
@@ -79,10 +82,9 @@ async function handleModalSubmit(interaction, client) {
     if (sent) {
       successCount++;
     } else {
-      blockedUsers.push(`<@${targetMember.id}>`);
+      blockedUserIds.push(targetMember.id);
     }
 
-    // 每發送 20 人更新一次進度提示，避免人數較多時畫面無動靜
     if ((i + 1) % 20 === 0 && i + 1 < unverifiedMembers.length) {
       await interaction.editReply({
         content: `⏳ 發送進度：**${i + 1} / ${unverifiedMembers.length}** 位（已成功送達 ${successCount} 位）...`
@@ -94,17 +96,36 @@ async function handleModalSubmit(interaction, client) {
     }
   }
 
-  // 5. 回報最終執行結果與未送達名單
+  // 5. 將本次發送結果寫入 Firestore 登錄存檔
+  await client.db.collection('verify_remind_logs').add(
+    sanitizeData({
+      executorId: interaction.user.id,
+      executorTag: interaction.user.tag,
+      verifiedRoleId,
+      verifyLocation: verifyLocation || '預設引導',
+      customMessage: customMessage || '',
+      totalUnverified: unverifiedMembers.length,
+      successCount,
+      blockedCount: blockedUserIds.length,
+      blockedUserIds,
+      createdAt: admin.firestore.FieldValue.serverTimestamp()
+    })
+  ).catch(err => {
+    console.error(`⚠️ [提醒驗證 - 寫入 Firestore 紀錄失敗]: ${err.message}`);
+  });
+
+  // 6. 回報最終執行結果與未送達名單
   const reportLines = [
-    `✅ **未驗證成員提醒發送完畢！**`,
+    `✅ **未驗證成員提醒發送完畢！（已登錄至資料庫）**`,
     `• **未驗證總人數**：**${unverifiedMembers.length}** 人`,
     `• **私訊成功送達**：**${successCount}** 人`,
-    `• **關閉私訊未送達**：**${blockedUsers.length}** 人`
+    `• **關閉私訊未送達**：**${blockedUserIds.length}** 人`
   ];
 
-  if (blockedUsers.length > 0) {
-    const previewList = blockedUsers.slice(0, 30).join('、');
-    const moreText = blockedUsers.length > 30 ? ` ...等共 ${blockedUsers.length} 人` : '';
+  if (blockedUserIds.length > 0) {
+    const blockedMentions = blockedUserIds.map(id => `<@${id}>`);
+    const previewList = blockedMentions.slice(0, 30).join('、');
+    const moreText = blockedMentions.length > 30 ? ` ...等共 ${blockedMentions.length} 人` : '';
     reportLines.push(`\n🔕 **以下成員已關閉伺服器私訊（未收到通知）**：\n${previewList}${moreText}`);
   }
 
