@@ -4,9 +4,12 @@ const { ROLES, LIMITS } = require('../config/constants');
 const { sanitizeData } = require('../utils/firestoreHelper');
 const { resolveGuildAndMember, safeSendDM, sleep } = require('../utils/discordHelper');
 
+// 預設驗證頻道 ID
+const DEFAULT_VERIFY_CHANNEL_ID = '1575875890519351546';
+
 /**
  * 處理「📣 發送未驗證成員提醒」表單送出
- * 1. 篩選未持有「已驗證」身分組的成員並逐一私訊提醒
+ * 1. 篩選未持有「已驗證」身分組的成員並逐一私訊提醒前往指定驗證頻道
  * 2. 將本次提醒執行紀錄寫入 Firestore (`verify_remind_logs`)
  */
 async function handleModalSubmit(interaction, client) {
@@ -27,8 +30,22 @@ async function handleModalSubmit(interaction, client) {
     return interaction.editReply({ content: '❌ 系統尚未設定 `ROLES.registered`（已驗證身分組 ID）。' });
   }
 
-  const verifyLocation = interaction.fields.getTextInputValue('verify_location')?.trim() || '';
+  const rawLocation = interaction.fields.getTextInputValue('verify_location')?.trim() || '';
   const customMessage = interaction.fields.getTextInputValue('verify_custom_msg')?.trim() || '';
+
+  // 解析目標頻道 ID 與顯示文字（未填寫時預設導向 1575875890519351546）
+  let targetChannelId = DEFAULT_VERIFY_CHANNEL_ID;
+  let locationDisplay = `<#${DEFAULT_VERIFY_CHANNEL_ID}>`;
+
+  if (rawLocation) {
+    const pureIdMatch = rawLocation.match(/^(?:<#)?(\d{17,20})>?$/);
+    if (pureIdMatch) {
+      targetChannelId = pureIdMatch[1];
+      locationDisplay = `<#${targetChannelId}>`;
+    } else {
+      locationDisplay = `**${rawLocation}**`;
+    }
+  }
 
   // 2. 拉取最新伺服器成員清單，篩選「非機器人」且「未持有已驗證身分組」的成員
   await guild.members.fetch().catch(err => {
@@ -49,20 +66,18 @@ async function handleModalSubmit(interaction, client) {
     content: `⏳ 偵測到 **${unverifiedMembers.length}** 位尚未驗證的成員，正在安全排隊發送私訊提醒中...`
   });
 
-  // 3. 組合私訊通知卡片
-  const serverUrl = `https://discord.com/channels/${guild.id}`;
+  // 3. 組合私訊通知卡片（直接附上驗證頻道跳轉連結）
+  const verifyChannelUrl = `https://discord.com/channels/${guild.id}/${targetChannelId}`;
   const descLines = [
     `您好！系統偵測到您在 **${guild.name}** 尚未完成身分登記與驗證，目前還沒有取得「已驗證」身分組。`,
-    verifyLocation
-      ? `📍 **前往登記位置**：**${verifyLocation}**`
-      : '📍 **前往登記方式**：請前往伺服器內的登記／通知設定頻道，勾選您的通知類別即可自動完成驗證！'
+    `📍 **前往驗證頻道**：${locationDisplay}（點擊頻道名稱或下方連結即可前往登記）`
   ];
 
   if (customMessage) {
     descLines.push(`\n📢 **管理員補充提示**：\n> ${customMessage.replace(/\n/g, '\n> ')}`);
   }
 
-  descLines.push(`\n👉 **[點此快速返回伺服器](${serverUrl})**`);
+  descLines.push(`\n👉 **[點此立即前往驗證頻道](${verifyChannelUrl})**`);
 
   const dmEmbed = new EmbedBuilder()
     .setColor(0xE67E22)
@@ -102,7 +117,8 @@ async function handleModalSubmit(interaction, client) {
       executorId: interaction.user.id,
       executorTag: interaction.user.tag,
       verifiedRoleId,
-      verifyLocation: verifyLocation || '預設引導',
+      targetChannelId,
+      verifyLocation: rawLocation || `<#${DEFAULT_VERIFY_CHANNEL_ID}>`,
       customMessage: customMessage || '',
       totalUnverified: unverifiedMembers.length,
       successCount,
@@ -117,6 +133,7 @@ async function handleModalSubmit(interaction, client) {
   // 6. 回報最終執行結果與未送達名單
   const reportLines = [
     `✅ **未驗證成員提醒發送完畢！（已登錄至資料庫）**`,
+    `• **引導驗證頻道**：${locationDisplay}`,
     `• **未驗證總人數**：**${unverifiedMembers.length}** 人`,
     `• **私訊成功送達**：**${successCount}** 人`,
     `• **關閉私訊未送達**：**${blockedUserIds.length}** 人`
