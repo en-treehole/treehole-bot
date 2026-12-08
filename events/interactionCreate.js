@@ -1,6 +1,7 @@
 const { Events } = require('discord.js');
 const bossRoleHandler = require('../handlers/bossRoleHandler');
 const raidHandler = require('../handlers/raidHandler');
+const verifyRemindHandler = require('../handlers/verifyRemindHandler');
 
 module.exports = {
   name: Events.InteractionCreate,
@@ -70,6 +71,11 @@ module.exports = {
       // 5. 表單送出路由 (ModalSubmit)
       if (interaction.isModalSubmit()) {
         const { customId } = interaction;
+
+        if (customId === 'verify_remind_modal') {
+          await verifyRemindHandler.handleModalSubmit(interaction, client);
+          return;
+        }
 
         if (
           customId === 'raid_create_modal' ||
