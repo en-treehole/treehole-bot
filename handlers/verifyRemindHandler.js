@@ -4,8 +4,8 @@ const { ROLES, LIMITS } = require('../config/constants');
 const { sanitizeData } = require('../utils/firestoreHelper');
 const { resolveGuildAndMember, safeSendDM, sleep } = require('../utils/discordHelper');
 
-// 預設驗證頻道 ID
-const DEFAULT_VERIFY_CHANNEL_ID = '1575875890519351546';
+// 固定引導驗證頻道 ID
+const VERIFY_CHANNEL_ID = '1575875890519351546';
 
 /**
  * 處理「📣 發送未驗證成員提醒」表單送出
@@ -30,22 +30,8 @@ async function handleModalSubmit(interaction, client) {
     return interaction.editReply({ content: '❌ 系統尚未設定 `ROLES.registered`（已驗證身分組 ID）。' });
   }
 
-  const rawLocation = interaction.fields.getTextInputValue('verify_location')?.trim() || '';
   const customMessage = interaction.fields.getTextInputValue('verify_custom_msg')?.trim() || '';
-
-  // 解析目標頻道 ID 與顯示文字（未填寫時預設導向 1575875890519351546）
-  let targetChannelId = DEFAULT_VERIFY_CHANNEL_ID;
-  let locationDisplay = `<#${DEFAULT_VERIFY_CHANNEL_ID}>`;
-
-  if (rawLocation) {
-    const pureIdMatch = rawLocation.match(/^(?:<#)?(\d{17,20})>?$/);
-    if (pureIdMatch) {
-      targetChannelId = pureIdMatch[1];
-      locationDisplay = `<#${targetChannelId}>`;
-    } else {
-      locationDisplay = `**${rawLocation}**`;
-    }
-  }
+  const locationDisplay = `<#${VERIFY_CHANNEL_ID}>`;
 
   // 2. 拉取最新伺服器成員清單，篩選「非機器人」且「未持有已驗證身分組」的成員
   await guild.members.fetch().catch(err => {
@@ -67,7 +53,7 @@ async function handleModalSubmit(interaction, client) {
   });
 
   // 3. 組合私訊通知卡片（直接附上驗證頻道跳轉連結）
-  const verifyChannelUrl = `https://discord.com/channels/${guild.id}/${targetChannelId}`;
+  const verifyChannelUrl = `https://discord.com/channels/${guild.id}/${VERIFY_CHANNEL_ID}`;
   const descLines = [
     `您好！系統偵測到您在 **${guild.name}** 尚未完成身分登記與驗證，目前還沒有取得「已驗證」身分組。`,
     `📍 **前往驗證頻道**：${locationDisplay}（點擊頻道名稱或下方連結即可前往登記）`
@@ -117,8 +103,8 @@ async function handleModalSubmit(interaction, client) {
       executorId: interaction.user.id,
       executorTag: interaction.user.tag,
       verifiedRoleId,
-      targetChannelId,
-      verifyLocation: rawLocation || `<#${DEFAULT_VERIFY_CHANNEL_ID}>`,
+      targetChannelId: VERIFY_CHANNEL_ID,
+      verifyLocation: locationDisplay,
       customMessage: customMessage || '',
       totalUnverified: unverifiedMembers.length,
       successCount,
