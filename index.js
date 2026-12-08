@@ -2,7 +2,7 @@ const dns = require('dns');
 const net = require('net');
 const https = require('https');
 dns.setDefaultResultOrder('ipv4first');
-// 關閉 Node 20 的 IPv6 快速切換嘗試，避免 Render 環境下 Discord REST 請求掛起
+// 關閉 Node 20 的 IPv6 快速切換嘗試，避免環境下 Discord REST 請求掛起
 if (typeof net.setDefaultAutoSelectFamily === 'function') {
   net.setDefaultAutoSelectFamily(false);
 }
@@ -14,35 +14,37 @@ if (typeof net.setDefaultAutoSelectFamily === 'function') {
  *
  * 【一、 核心技術棧與運行環境】
  * - 執行環境：Node.js (18 以上) + Discord.js v14 + Express.js + Firebase Admin SDK
- * - 部署架構：GitHub + Render (Web Service) + UptimeRobot (每 5 分鐘 Ping `/` 保活)
+ * - 部署架構：GitHub + Railway（24 小時常駐在線）
  * - 網路防護：`index.js` 最頂端強制執行 IPv4 優先與關閉 AutoSelectFamily，
  *             並內建 Discord API 網路探測、REST 限流監聽與 120 秒連線看門狗。
  * - 環境變數：DISCORD_TOKEN, CLIENT_ID, GUILD_ID, FIREBASE_SERVICE_ACCOUNT, PORT
  *
  * ----------------------------------------------------------------------------
  * 【二、 專案目錄與模組職責】
- * - index.js                      : 總機入口（IPv4 優先、Firebase 單例初始化、Express 保活、
- *                                   全域錯誤攔截、網路探測與連線看門狗、動態載入指令與事件）。
- * - config/bossRoles.js           : 【獨立設定檔】突襲王通知身分組清單（新增/修改王只需改這支）。
- * - config/constants.js           : 系統通用常數、已驗證身分組 ID (`1575876351154462750`) 與上限設定。
- * - events/ready.js               : 機器人上線時清除舊全域指令、同步伺服器 Slash 指令並預熱成員快取。
- * - events/interactionCreate.js   : 終極互動路由器，統一派發指令、按鈕、下拉選單與 Modal 表單。
- * - events/messageCreate.js       : 處理「回覆字卡點名」、「貼上樣式自動開團」與全伺服器 `@` 自動私訊。
- * - commands/setupBossPanel.js    : `/發送通知面板`（管理員建立常駐的突襲王通知領取面板）。
- * - commands/createRaid.js        : `/開團`（彈出乾淨表單建立報團面板）。
- * - commands/remindVerify.js      : `/提醒驗證`（管理員自由輸入提示訊息，私訊所有未驗證成員）。
- * - handlers/bossRoleHandler.js   : 處理突襲王通知身分組領取、自動補發「已驗證」身分組與退訂同步。
- * - handlers/raidHandler.js       : 處理報團面板渲染、備取審核打勾、回覆點名、樣式轉字卡與時間異動通知。
- * - handlers/verifyRemindHandler.js : 篩選未持有「已驗證」身分組成員、群發私訊提醒並寫入 Firestore 紀錄。
- * - utils/discordHelper.js        : 跨頻道與私訊 DM Fallback 成員解析、安全私訊與休眠節流工具。
- * - utils/firestoreHelper.js      : 寫入資料庫前遞迴過濾 null 與 undefined，並提供小寫鍵值去重。
+ * - index.js                          : 總機入口（IPv4 優先、Firebase 單例初始化、Express 保活、
+ *                                       全域錯誤攔截、連線看門狗、每日凌晨排程與動態載入模組）。
+ * - config/bossRoles.js               : 【獨立設定檔】突襲王通知身分組清單（新增/修改王只需改這支）。
+ * - config/constants.js               : 系統通用常數、已驗證身分組 ID (`1575876351154462750`) 與上限設定。
+ * - events/ready.js                   : 機器人上線時清除舊全域指令、同步伺服器 Slash 指令並預熱成員快取。
+ * - events/interactionCreate.js       : 終極互動路由器，統一派發指令、按鈕、下拉選單與 Modal 表單。
+ * - events/messageCreate.js           : 處理「回覆字卡點名」、「貼上樣式自動開團」與全伺服器 `@` 自動私訊。
+ * - commands/setupBossPanel.js        : `/發送通知面板`（管理員建立常駐的突襲王通知領取面板）。
+ * - commands/createRaid.js            : `/開團`（彈出乾淨表單建立報團面板）。
+ * - commands/remindVerify.js          : `/提醒驗證`（管理員自由輸入提示訊息，私訊所有未驗證成員）。
+ * - handlers/bossRoleHandler.js       : 處理突襲王通知身分組領取、自動補發「已驗證」身分組與退訂同步。
+ * - handlers/raidHandler.js           : 處理報團面板渲染、備取審核打勾、回覆點名、樣式轉字卡與時間異動通知。
+ * - handlers/verifyRemindHandler.js   : 篩選未持有「已驗證」身分組成員、群發私訊提醒並寫入 Firestore 紀錄。
+ * - handlers/unverifiedCleanupHandler.js : 每日台灣時間 00:00 自動巡檢（第 6 天提醒、第 7 天移出並附重返連結）。
+ * - utils/discordHelper.js            : 跨頻道與私訊 DM Fallback 成員解析、安全私訊與休眠節流工具。
+ * - utils/firestoreHelper.js          : 寫入資料庫前遞迴過濾 null 與 undefined，並提供小寫鍵值去重。
  *
  * ----------------------------------------------------------------------------
  * 【三、 開發與擴充鐵律】
  * 1. Modal 3 秒生死線：呼叫 `interaction.showModal()` 前「絕對嚴禁」呼叫 `deferReply()`；
  *    表單送出後 (`isModalSubmit`) 必須在第一行立刻 `await interaction.deferReply({ ephemeral: true })`。
  * 2. 所有輸入框不設定灰色預設提示字 (Placeholder)，維持乾淨介面。
- * 3. Discord 伺服器設定 -> 身分組中，`Treehole-bot` 必須拖曳至「已驗證」與所有突襲王身分組上方。
+ * 3. Discord 伺服器設定 -> 身分組中，`Treehole-bot` 必須拖曳至「已驗證」與所有突襲王身分組上方，
+ *    並開啟「踢出成員（Kick Members）」權限。
  * ============================================================================
  */
 
@@ -58,6 +60,7 @@ const {
   Partials,
   Events
 } = require('discord.js');
+const { startUnverifiedCleanupScheduler } = require('./handlers/unverifiedCleanupHandler');
 
 // 1. 檢查必要環境變數
 const requiredEnv = ['DISCORD_TOKEN', 'CLIENT_ID', 'GUILD_ID', 'FIREBASE_SERVICE_ACCOUNT'];
@@ -132,7 +135,7 @@ if (fs.existsSync(eventsPath)) {
   }
 }
 
-// 6. 啟動 Express 保活伺服器（供 UptimeRobot 每 5 分鐘 Ping）
+// 6. 啟動 Express 保活伺服器
 const app = express();
 const PORT = process.env.PORT || 3000;
 
@@ -172,7 +175,7 @@ client.on('shardError', (err) => {
   console.error('❌ [Discord WebSocket 分片錯誤]:', err.message);
 });
 
-// 8. 啟動前先探測 Render 對 Discord API 的網路狀態（診斷是否遭限流或封鎖）
+// 8. 啟動前先探測對 Discord API 的網路狀態
 https.get('https://discord.com/api/v10/gateway', (res) => {
   console.log(`📡 [網路探測] Discord API 回應狀態碼：HTTP ${res.statusCode}`);
   res.resume();
@@ -180,7 +183,7 @@ https.get('https://discord.com/api/v10/gateway', (res) => {
   console.error(`❌ [網路探測失敗] 無法連線至 Discord API：${err.message}`);
 });
 
-// 9. 連線至 Discord Gateway（看門狗放寬至 120 秒，避免誤殺限流排隊）
+// 9. 連線至 Discord Gateway（看門狗 120 秒）
 console.log('⏳ [系統] 正在連線至 Discord Gateway...');
 const loginWatchdog = setTimeout(() => {
   if (!client.isReady()) {
@@ -191,6 +194,8 @@ const loginWatchdog = setTimeout(() => {
 
 client.once(Events.ClientReady, () => {
   clearTimeout(loginWatchdog);
+  // 啟動每日台灣時間凌晨 00:00 未驗證成員自動巡檢排程
+  startUnverifiedCleanupScheduler(client);
 });
 
 client.login(process.env.DISCORD_TOKEN).catch(err => {
