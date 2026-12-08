@@ -11,7 +11,7 @@ const { LIMITS } = require('../config/constants');
 module.exports = {
   data: new SlashCommandBuilder()
     .setName('提醒驗證')
-    .setDescription('【管理員專用】私訊提醒尚未持有「已驗證」身分組的成員前往登記驗證')
+    .setDescription('【管理員專用】私訊提醒尚未持有「已驗證」身分組的成員前往驗證頻道登記')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles),
 
   async execute(interaction) {
@@ -19,13 +19,6 @@ module.exports = {
     const modal = new ModalBuilder()
       .setCustomId('verify_remind_modal')
       .setTitle('📣 發送未驗證成員提醒'.substring(0, LIMITS.TITLE_MAX));
-
-    const locationInput = new TextInputBuilder()
-      .setCustomId('verify_location')
-      .setLabel('登記驗證的頻道 / 位置（選填）')
-      .setStyle(TextInputStyle.Short)
-      .setMaxLength(80)
-      .setRequired(false);
 
     const customMsgInput = new TextInputBuilder()
       .setCustomId('verify_custom_msg')
@@ -35,7 +28,6 @@ module.exports = {
       .setRequired(false);
 
     modal.addComponents(
-      new ActionRowBuilder().addComponents(locationInput),
       new ActionRowBuilder().addComponents(customMsgInput)
     );
 
