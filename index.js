@@ -1,5 +1,6 @@
 const dns = require('dns');
 const net = require('net');
+const https = require('https');
 dns.setDefaultResultOrder('ipv4first');
 // 關閉 Node 20 的 IPv6 快速切換嘗試，避免 Render 環境下 Discord REST 請求掛起
 if (typeof net.setDefaultAutoSelectFamily === 'function') {
@@ -15,13 +16,13 @@ if (typeof net.setDefaultAutoSelectFamily === 'function') {
  * - 執行環境：Node.js (18 以上) + Discord.js v14 + Express.js + Firebase Admin SDK
  * - 部署架構：GitHub + Render (Web Service) + UptimeRobot (每 5 分鐘 Ping `/` 保活)
  * - 網路防護：`index.js` 最頂端強制執行 IPv4 優先與關閉 AutoSelectFamily，
- *             並內建 Discord REST 限流監聽與 30 秒連線看門狗（卡死自動重啟換節點）。
+ *             並內建 Discord API 網路探測、REST 限流監聽與 120 秒連線看門狗。
  * - 環境變數：DISCORD_TOKEN, CLIENT_ID, GUILD_ID, FIREBASE_SERVICE_ACCOUNT, PORT
  *
  * ----------------------------------------------------------------------------
  * 【二、 專案目錄與模組職責】
  * - index.js                      : 總機入口（IPv4 優先、Firebase 單例初始化、Express 保活、
- *                                   全域錯誤攔截、連線看門狗、動態載入指令與事件）。
+ *                                   全域錯誤攔截、網路探測與連線看門狗、動態載入指令與事件）。
  * - config/bossRoles.js           : 【獨立設定檔】突襲王通知身分組清單（新增/修改王只需改這支）。
  * - config/constants.js           : 系統通用常數、已驗證身分組 ID (`1575876351154462750`) 與上限設定。
  * - events/ready.js               : 機器人上線時清除舊全域指令、同步伺服器 Slash 指令並預熱成員快取。
@@ -156,6 +157,13 @@ client.rest.on('rateLimited', (info) => {
   console.warn(`⚠️ [Discord 限流警告] 路由 ${info.route} 觸發限流，需等待 ${info.retryAfter}ms`);
 });
 
+// 印出關鍵連線除錯訊息（過濾掉每 40 秒一次的心跳包）
+client.on('debug', (info) => {
+  if (!info.includes('Heartbeat')) {
+    console.log(`🛠️ [Gateway 除錯] ${info}`);
+  }
+});
+
 client.on('error', (err) => {
   console.error('❌ [Discord Client 錯誤]:', err.message);
 });
@@ -164,14 +172,22 @@ client.on('shardError', (err) => {
   console.error('❌ [Discord WebSocket 分片錯誤]:', err.message);
 });
 
-// 8. 連線至 Discord Gateway（附帶 30 秒連線看門狗，卡死自動重啟換節點）
+// 8. 啟動前先探測 Render 對 Discord API 的網路狀態（診斷是否遭限流或封鎖）
+https.get('https://discord.com/api/v10/gateway', (res) => {
+  console.log(`📡 [網路探測] Discord API 回應狀態碼：HTTP ${res.statusCode}`);
+  res.resume();
+}).on('error', (err) => {
+  console.error(`❌ [網路探測失敗] 無法連線至 Discord API：${err.message}`);
+});
+
+// 9. 連線至 Discord Gateway（看門狗放寬至 120 秒，避免誤殺限流排隊）
 console.log('⏳ [系統] 正在連線至 Discord Gateway...');
 const loginWatchdog = setTimeout(() => {
   if (!client.isReady()) {
-    console.error('❌ [連線逾時] 超過 30 秒未收到 Discord Gateway 回應（可能為 Render 共用 IP 限流），正在自動重啟...');
+    console.error('❌ [連線逾時] 超過 120 秒未完成 Discord Gateway 握手，正在自動重啟...');
     process.exit(1);
   }
-}, 30000);
+}, 120000);
 
 client.once(Events.ClientReady, () => {
   clearTimeout(loginWatchdog);
