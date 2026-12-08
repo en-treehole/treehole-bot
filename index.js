@@ -1,5 +1,10 @@
 const dns = require('dns');
+const net = require('net');
 dns.setDefaultResultOrder('ipv4first');
+// 關閉 Node 20 的 IPv6 快速切換嘗試，避免 Render 環境下 Discord REST 請求掛起
+if (typeof net.setDefaultAutoSelectFamily === 'function') {
+  net.setDefaultAutoSelectFamily(false);
+}
 
 /**
  * ============================================================================
@@ -9,14 +14,14 @@ dns.setDefaultResultOrder('ipv4first');
  * 【一、 核心技術棧與運行環境】
  * - 執行環境：Node.js (18 以上) + Discord.js v14 + Express.js + Firebase Admin SDK
  * - 部署架構：GitHub + Render (Web Service) + UptimeRobot (每 5 分鐘 Ping `/` 保活)
- * - 網路防護：`index.js` 最頂端強制執行 `dns.setDefaultResultOrder('ipv4first')`，
- *             防止 Render 環境的 IPv6 路由黑洞導致 Discord Gateway 連線掛起。
+ * - 網路防護：`index.js` 最頂端強制執行 IPv4 優先與關閉 AutoSelectFamily，
+ *             並內建 Discord REST 限流監聽與 30 秒連線看門狗（卡死自動重啟換節點）。
  * - 環境變數：DISCORD_TOKEN, CLIENT_ID, GUILD_ID, FIREBASE_SERVICE_ACCOUNT, PORT
  *
  * ----------------------------------------------------------------------------
  * 【二、 專案目錄與模組職責】
  * - index.js                      : 總機入口（IPv4 優先、Firebase 單例初始化、Express 保活、
- *                                   全域不死鳥錯誤攔截、動態載入指令與事件）。
+ *                                   全域錯誤攔截、連線看門狗、動態載入指令與事件）。
  * - config/bossRoles.js           : 【獨立設定檔】突襲王通知身分組清單（新增/修改王只需改這支）。
  * - config/constants.js           : 系統通用常數、已驗證身分組 ID (`1575876351154462750`) 與上限設定。
  * - events/ready.js               : 機器人上線時清除舊全域指令、同步伺服器 Slash 指令並預熱成員快取。
@@ -32,26 +37,7 @@ dns.setDefaultResultOrder('ipv4first');
  * - utils/firestoreHelper.js      : 寫入資料庫前遞迴過濾 null 與 undefined，並提供小寫鍵值去重。
  *
  * ----------------------------------------------------------------------------
- * 【三、 四大核心業務流程】
- * 1. 突襲王通知訂閱與自動驗證
- *    - 成員在面板勾選任一突襲王類別時，系統即時發放對應身分組並同步補發「已驗證」身分組。
- *    - 取消全部突襲王通知時，會保留「已驗證」身分組，不影響一般頻道瀏覽權限。
- *
- * 2. 分類標記自動私訊引擎
- *    - 任何人在頻道標記 `@突襲王身分組` 或 `@個人` 時，自動以 userId 去重發送私訊與訊息跳轉連結。
- *
- * 3. 報團審核與快速開團系統
- *    - 玩家點擊「📝 登記報名」填寫資料後一律進入「備取名單」，由團長透過「⭕ 錄取正取」單人打勾錄取。
- *    - 支援團長直接「回覆 (Reply)」報團字卡並輸入 `@成員 遊戲ID/職業/等級` 直接排入正取。
- *    - 支援在頻道直接貼上固定開團樣式文字，自動轉成互動字卡、寫入正取並刪除原始文字。
- *    - 團長透過「✏️ 修改資訊」調整出團時間時，系統會自動私訊通知所有正取團員時間異動。
- *
- * 4. 未驗證成員私訊提醒 (`/提醒驗證`)
- *    - 管理員輸入驗證頻道位置與自訂提示訊息後，系統篩選所有未持有「已驗證」身分組的成員，
- *      逐一發送私訊提醒，並將發送結果登錄至 Firestore (`verify_remind_logs`)。
- *
- * ----------------------------------------------------------------------------
- * 【四、 開發與擴充鐵律】
+ * 【三、 開發與擴充鐵律】
  * 1. Modal 3 秒生死線：呼叫 `interaction.showModal()` 前「絕對嚴禁」呼叫 `deferReply()`；
  *    表單送出後 (`isModalSubmit`) 必須在第一行立刻 `await interaction.deferReply({ ephemeral: true })`。
  * 2. 所有輸入框不設定灰色預設提示字 (Placeholder)，維持乾淨介面。
@@ -68,7 +54,8 @@ const {
   Client,
   Collection,
   GatewayIntentBits,
-  Partials
+  Partials,
+  Events
 } = require('discord.js');
 
 // 1. 檢查必要環境變數
@@ -156,7 +143,7 @@ app.listen(PORT, () => {
   console.log(`🌐 [Express] 保活伺服器已啟動，監聽埠號：${PORT}`);
 });
 
-// 7. 全域不死鳥防護（捕捉未處理異常，防止機器人閃退）
+// 7. 全域不死鳥防護與 Discord 限流／連線狀態監聽
 process.on('unhandledRejection', (reason) => {
   console.error('⚠️ [全域防護 - Unhandled Rejection]:', reason);
 });
@@ -165,9 +152,33 @@ process.on('uncaughtException', (err) => {
   console.error('⚠️ [全域防護 - Uncaught Exception]:', err);
 });
 
-// 8. 連線至 Discord Gateway
+client.rest.on('rateLimited', (info) => {
+  console.warn(`⚠️ [Discord 限流警告] 路由 ${info.route} 觸發限流，需等待 ${info.retryAfter}ms`);
+});
+
+client.on('error', (err) => {
+  console.error('❌ [Discord Client 錯誤]:', err.message);
+});
+
+client.on('shardError', (err) => {
+  console.error('❌ [Discord WebSocket 分片錯誤]:', err.message);
+});
+
+// 8. 連線至 Discord Gateway（附帶 30 秒連線看門狗，卡死自動重啟換節點）
 console.log('⏳ [系統] 正在連線至 Discord Gateway...');
+const loginWatchdog = setTimeout(() => {
+  if (!client.isReady()) {
+    console.error('❌ [連線逾時] 超過 30 秒未收到 Discord Gateway 回應（可能為 Render 共用 IP 限流），正在自動重啟...');
+    process.exit(1);
+  }
+}, 30000);
+
+client.once(Events.ClientReady, () => {
+  clearTimeout(loginWatchdog);
+});
+
 client.login(process.env.DISCORD_TOKEN).catch(err => {
+  clearTimeout(loginWatchdog);
   console.error(`❌ [致命錯誤] Discord 登入失敗，請檢查 DISCORD_TOKEN： ${err.message}`);
   process.exit(1);
 });
