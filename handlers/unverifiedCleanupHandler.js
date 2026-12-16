@@ -4,7 +4,8 @@ const { ROLES, LIMITS } = require('../config/constants');
 const { sanitizeData } = require('../utils/firestoreHelper');
 const { safeSendDM, sleep } = require('../utils/discordHelper');
 
-// 固定驗證頻道與重新加入邀請連結
+// 固定「已驗證」身分組 ID、驗證頻道與重新加入邀請連結
+const VERIFIED_ROLE_ID = '1575876351154462750';
 const VERIFY_CHANNEL_ID = '1575875890519351546';
 const REJOIN_INVITE_URL = 'https://discord.gg/ABUmsKcnPu';
 
@@ -12,6 +13,16 @@ const REJOIN_INVITE_URL = 'https://discord.gg/ABUmsKcnPu';
 const DAY_6_THRESHOLD_MS = 5.5 * 24 * 60 * 60 * 1000; // 滿 5.5 天後於最近的凌晨 00:00 發出第 6 天提醒
 const DAY_7_AFTER_REMIND_MS = 20 * 60 * 60 * 1000;   // 發出提醒後隔天凌晨 00:00（至少間隔 20 小時）執行移出
 const TAIPEI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/**
+ * 檢查成員是否持有「已驗證」身分組（雙重確認 1575876351154462750 與 constants 設定）
+ */
+function hasVerifiedRole(member) {
+  if (!member || !member.roles) return false;
+  if (member.roles.cache.has(VERIFIED_ROLE_ID)) return true;
+  if (ROLES.registered && member.roles.cache.has(ROLES.registered)) return true;
+  return false;
+}
 
 /**
  * 取得目前台灣時間（UTC+8）的日期字串（YYYY-MM-DD）與小時數（0~23）
@@ -49,12 +60,6 @@ function getMsUntilNextTaipeiMidnight(nowMs = Date.now()) {
 async function runDailyUnverifiedCheck(client) {
   const nowMs = Date.now();
   const { dateStr: todayStr } = getTaipeiTimeInfo(nowMs);
-  const verifiedRoleId = ROLES.registered;
-
-  if (!verifiedRoleId) {
-    console.warn('⚠️ [自動整理排程] 缺少 ROLES.registered 設定，略過本次巡檢。');
-    return;
-  }
 
   const guild = client.guilds.cache.get(process.env.GUILD_ID)
     || await client.guilds.fetch(process.env.GUILD_ID).catch(() => null);
@@ -64,7 +69,7 @@ async function runDailyUnverifiedCheck(client) {
     return;
   }
 
-  // 1. 讀取或初始化系統基準時間（確保功能上線前已存在的舊成員從今天起算 7 天寬限期）
+  // 1. 讀取或初始化系統基準時間（確保功能上線前已存在的舊成員從啟用當天起算 7 天寬限期）
   const configRef = client.db.collection('system_config').doc('unverified_cleanup');
   const configSnap = await configRef.get();
   let enabledAtMs = nowMs;
@@ -84,10 +89,10 @@ async function runDailyUnverifiedCheck(client) {
     }
   }
 
-  console.log(`🕛 [自動整理排程] 開始執行 ${todayStr} 00:00 未驗證成員巡檢...`);
+  console.log(`🕛 [自動整理排程] 開始執行 ${todayStr} 00:00 未驗證成員巡檢（檢查身分組：${VERIFIED_ROLE_ID}）...`);
 
-  // 2. 拉取最新成員列表與目前 Firestore 追蹤紀錄
-  await guild.members.fetch().catch(err => {
+  // 2. 強制向 Discord API 拉取最新全體成員清單與 Firestore 追蹤紀錄
+  await guild.members.fetch({ force: true }).catch(err => {
     console.warn(`⚠️ [自動整理排程] 拉取成員清單警告：${err.message}`);
   });
 
@@ -101,34 +106,50 @@ async function runDailyUnverifiedCheck(client) {
   let removedCount = 0;
 
   // 3. 逐一檢查伺服器成員
-  for (const member of guild.members.cache.values()) {
-    if (member.user.bot) continue;
+  for (const cachedMember of guild.members.cache.values()) {
+    if (cachedMember.user.bot) continue;
 
-    // 若已取得「已驗證」身分組，且先前有追蹤紀錄則清除
-    if (member.roles.cache.has(verifiedRoleId)) {
-      if (trackingMap.has(member.id)) {
-        await trackingCol.doc(member.id).delete().catch(() => {});
+    // 先檢查快取是否已持有「已驗證」身分組 (1575876351154462750)
+    if (hasVerifiedRole(cachedMember)) {
+      if (trackingMap.has(cachedMember.id)) {
+        await trackingCol.doc(cachedMember.id).delete().catch(() => {});
       }
       continue;
     }
 
     // 保護服主與具備管理權限的成員，避免誤判
     if (
-      member.id === guild.ownerId ||
-      member.permissions.has(PermissionFlagsBits.Administrator) ||
-      member.permissions.has(PermissionFlagsBits.ManageRoles) ||
-      member.permissions.has(PermissionFlagsBits.KickMembers)
+      cachedMember.id === guild.ownerId ||
+      cachedMember.permissions.has(PermissionFlagsBits.Administrator) ||
+      cachedMember.permissions.has(PermissionFlagsBits.ManageRoles) ||
+      cachedMember.permissions.has(PermissionFlagsBits.KickMembers)
     ) {
       continue;
     }
 
-    const joinedMs = member.joinedTimestamp || enabledAtMs;
+    const joinedMs = cachedMember.joinedTimestamp || enabledAtMs;
     const effectiveStartMs = Math.max(joinedMs, enabledAtMs);
     const elapsedMs = nowMs - effectiveStartMs;
-    const record = trackingMap.get(member.id);
+    const record = trackingMap.get(cachedMember.id);
 
     // 情況 A：昨天凌晨已發過第 6 天提醒，且已間隔至少 20 小時 → 第 7 天執行移出
     if (record?.day6RemindedAtMs && (nowMs - record.day6RemindedAtMs) >= DAY_7_AFTER_REMIND_MS) {
+      // ⚠️ 關鍵防護：執行踢出前，強制向 Discord API 即時重抓該成員最新資料，杜絕快取延遲誤踢
+      const freshMember = await guild.members.fetch({ user: cachedMember.id, force: true }).catch(() => null);
+      if (!freshMember) {
+        // 成員已自行離開伺服器，清除追蹤紀錄即可
+        await trackingCol.doc(cachedMember.id).delete().catch(() => {});
+        continue;
+      }
+
+      if (hasVerifiedRole(freshMember)) {
+        console.log(`✅ [自動整理排程] 即時複查確認 ${freshMember.user.tag} 已持有已驗證身分組 (${VERIFIED_ROLE_ID})，取消移出並清除追蹤。`);
+        await trackingCol.doc(freshMember.id).delete().catch(() => {});
+        continue;
+      }
+
+      const rolesAtCheck = Array.from(freshMember.roles.cache.keys());
+
       const removalEmbed = new EmbedBuilder()
         .setColor(0x5DADE2)
         .setTitle('🍃 【大夥的樹洞】身分驗證通知'.substring(0, LIMITS.TITLE_MAX))
@@ -147,31 +168,33 @@ async function runDailyUnverifiedCheck(client) {
         .setFooter({ text: '大夥的樹洞｜系統自動通知' });
 
       // 必須在踢出前先發送私訊，否則失去共同伺服器後將無法傳送
-      const dmSent = await safeSendDM(member, { embeds: [removalEmbed] });
+      const dmSent = await safeSendDM(freshMember, { embeds: [removalEmbed] });
       await sleep(500);
 
       let kicked = false;
       let kickError = '';
-      if (member.kickable) {
+      if (freshMember.kickable) {
         try {
-          await member.kick('加入樹洞滿一週未完成身分組驗證（系統自動定期整理）');
+          await freshMember.kick('加入樹洞滿一週未完成身分組驗證（系統自動定期整理）');
           kicked = true;
           removedCount++;
         } catch (err) {
           kickError = err.message;
-          console.error(`❌ [自動整理排程] 無法移出成員 ${member.user.tag} (${member.id})：${err.message}`);
+          console.error(`❌ [自動整理排程] 無法移出成員 ${freshMember.user.tag} (${freshMember.id})：${err.message}`);
         }
       } else {
         kickError = '機器人權限不足或身分組順序低於該成員';
-        console.warn(`⚠️ [自動整理排程] 無法移出 ${member.user.tag}：${kickError}`);
+        console.warn(`⚠️ [自動整理排程] 無法移出 ${freshMember.user.tag}：${kickError}`);
       }
 
-      // 寫入移出歷史紀錄並刪除進行中追蹤
+      // 寫入移出歷史紀錄（包含當時所持有的所有身分組 ID 供查核）
       await client.db.collection('unverified_kick_logs').add(
         sanitizeData({
-          userId: member.id,
-          userTag: member.user.tag,
-          displayName: member.displayName,
+          userId: freshMember.id,
+          userTag: freshMember.user.tag,
+          displayName: freshMember.displayName,
+          verifiedRoleChecked: VERIFIED_ROLE_ID,
+          rolesAtCheck,
           joinedAtMs: joinedMs,
           effectiveStartMs,
           day6RemindedAtMs: record.day6RemindedAtMs,
@@ -184,7 +207,7 @@ async function runDailyUnverifiedCheck(client) {
       ).catch(() => {});
 
       if (kicked) {
-        await trackingCol.doc(member.id).delete().catch(() => {});
+        await trackingCol.doc(freshMember.id).delete().catch(() => {});
       }
 
       await sleep(LIMITS.DM_BATCH_DELAY_MS);
@@ -193,6 +216,15 @@ async function runDailyUnverifiedCheck(client) {
 
     // 情況 B：尚未發過第 6 天提醒，且停留時間已達第 6 天門檻 → 發送第 6 天驗證提醒
     if (!record?.day6RemindedAtMs && elapsedMs >= DAY_6_THRESHOLD_MS) {
+      // 發送提醒前同樣強制向 Discord API 即時複查一次
+      const freshMember = await guild.members.fetch({ user: cachedMember.id, force: true }).catch(() => null);
+      if (!freshMember) continue;
+
+      if (hasVerifiedRole(freshMember)) {
+        await trackingCol.doc(freshMember.id).delete().catch(() => {});
+        continue;
+      }
+
       const reminderEmbed = new EmbedBuilder()
         .setColor(0xF5B041)
         .setTitle('🔔 【大夥的樹洞】身分組驗證提醒'.substring(0, LIMITS.TITLE_MAX))
@@ -210,13 +242,13 @@ async function runDailyUnverifiedCheck(client) {
         ].join('\n'))
         .setFooter({ text: '大夥的樹洞｜系統自動通知' });
 
-      const dmSent = await safeSendDM(member, { embeds: [reminderEmbed] });
+      const dmSent = await safeSendDM(freshMember, { embeds: [reminderEmbed] });
       remindedCount++;
 
-      await trackingCol.doc(member.id).set(
+      await trackingCol.doc(freshMember.id).set(
         sanitizeData({
-          userId: member.id,
-          userTag: member.user.tag,
+          userId: freshMember.id,
+          userTag: freshMember.user.tag,
           joinedAtMs: joinedMs,
           effectiveStartMs,
           day6RemindedAtMs: nowMs,
@@ -226,7 +258,7 @@ async function runDailyUnverifiedCheck(client) {
         }),
         { merge: true }
       ).catch(err => {
-        console.error(`⚠️ [自動整理排程] 寫入追蹤紀錄失敗 (${member.id})：${err.message}`);
+        console.error(`⚠️ [自動整理排程] 寫入追蹤紀錄失敗 (${freshMember.id})：${err.message}`);
       });
 
       await sleep(LIMITS.DM_BATCH_DELAY_MS);
