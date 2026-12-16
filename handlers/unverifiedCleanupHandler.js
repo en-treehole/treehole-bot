@@ -4,9 +4,10 @@ const { ROLES, LIMITS } = require('../config/constants');
 const { sanitizeData } = require('../utils/firestoreHelper');
 const { safeSendDM, sleep } = require('../utils/discordHelper');
 
-// 固定「已驗證」身分組 ID、驗證頻道與重新加入邀請連結
+// 固定「已驗證」身分組 ID、驗證頻道、管理員預警頻道與重新加入邀請連結
 const VERIFIED_ROLE_ID = '1575876351154462750';
 const VERIFY_CHANNEL_ID = '1575875890519351546';
+const ADMIN_ALERT_CHANNEL_ID = '1582610362367344760';
 const REJOIN_INVITE_URL = 'https://discord.gg/ABUmsKcnPu';
 
 // 時間門檻設定（毫秒）
@@ -55,7 +56,51 @@ function getMsUntilNextTaipeiMidnight(nowMs = Date.now()) {
 }
 
 /**
- * 執行每日凌晨 00:00 未驗證成員巡檢（第 6 天提醒、第 7 天友善請離）
+ * 發送「🚨 即將踢出預警」名單至管理員頻道 (1582610362367344760)
+ */
+async function sendAdminWarningReport(guild, warnedList) {
+  if (!warnedList || warnedList.length === 0) return;
+
+  const alertChannel = guild.channels.cache.get(ADMIN_ALERT_CHANNEL_ID)
+    || await guild.channels.fetch(ADMIN_ALERT_CHANNEL_ID).catch(() => null);
+
+  if (!alertChannel || !alertChannel.isTextBased()) {
+    console.warn(`⚠️ [自動整理排程] 找不到管理員預警頻道 (${ADMIN_ALERT_CHANNEL_ID}) 或無發訊權限。`);
+    return;
+  }
+
+  const memberLines = warnedList.map(item => {
+    const joinedRel = item.joinedAtMs ? `<t:${Math.floor(item.joinedAtMs / 1000)}:R>` : '未知';
+    const dmStatus = item.dmSent ? '✅ 已送達' : '🔕 關閉私訊（未收到通知）';
+    return `• <@${item.id}> (\`${item.tag}\`)｜加入：${joinedRel}｜私訊：${dmStatus}`;
+  });
+
+  const headerLines = [
+    `以下共 **${warnedList.length}** 位成員加入樹洞已滿 6 天，且尚未取得「已驗證」身分組。`,
+    '系統已於今日凌晨 `00:00` 發送第 6 天預警通知；若 **明天凌晨 00:00 前** 仍未完成驗證，系統將自動移出名單：',
+    ''
+  ];
+
+  // 防護 Embed 描述字數上限（4096 字元），若名單過長自動截斷並標註總數
+  let bodyText = headerLines.join('\n') + memberLines.join('\n');
+  if (bodyText.length > 3950) {
+    bodyText = bodyText.substring(0, 3900) + `\n...（名單過長已截斷，共計 **${warnedList.length}** 位預警人員）`;
+  }
+
+  const alertEmbed = new EmbedBuilder()
+    .setColor(0xE74C3C)
+    .setTitle('🚨 即將踢出預警'.substring(0, LIMITS.TITLE_MAX))
+    .setDescription(bodyText)
+    .setFooter({ text: '大夥的樹洞｜每日 00:00 自動整理預警' })
+    .setTimestamp();
+
+  await alertChannel.send({ embeds: [alertEmbed] }).catch(err => {
+    console.error(`❌ [自動整理排程] 發送管理員預警通報失敗：${err.message}`);
+  });
+}
+
+/**
+ * 執行每日凌晨 00:00 未驗證成員巡檢（第 6 天提醒＋管理員預警通報、第 7 天友善請離）
  */
 async function runDailyUnverifiedCheck(client) {
   const nowMs = Date.now();
@@ -102,7 +147,7 @@ async function runDailyUnverifiedCheck(client) {
   trackingSnap.forEach(doc => trackingMap.set(doc.id, doc.data()));
 
   const verifyChannelUrl = `https://discord.com/channels/${guild.id}/${VERIFY_CHANNEL_ID}`;
-  let remindedCount = 0;
+  const warnedMembers = [];
   let removedCount = 0;
 
   // 3. 逐一檢查伺服器成員
@@ -137,7 +182,6 @@ async function runDailyUnverifiedCheck(client) {
       // ⚠️ 關鍵防護：執行踢出前，強制向 Discord API 即時重抓該成員最新資料，杜絕快取延遲誤踢
       const freshMember = await guild.members.fetch({ user: cachedMember.id, force: true }).catch(() => null);
       if (!freshMember) {
-        // 成員已自行離開伺服器，清除追蹤紀錄即可
         await trackingCol.doc(cachedMember.id).delete().catch(() => {});
         continue;
       }
@@ -214,9 +258,8 @@ async function runDailyUnverifiedCheck(client) {
       continue;
     }
 
-    // 情況 B：尚未發過第 6 天提醒，且停留時間已達第 6 天門檻 → 發送第 6 天驗證提醒
+    // 情況 B：尚未發過第 6 天提醒，且停留時間已達第 6 天門檻 → 發送第 6 天驗證提醒並加入預警清單
     if (!record?.day6RemindedAtMs && elapsedMs >= DAY_6_THRESHOLD_MS) {
-      // 發送提醒前同樣強制向 Discord API 即時複查一次
       const freshMember = await guild.members.fetch({ user: cachedMember.id, force: true }).catch(() => null);
       if (!freshMember) continue;
 
@@ -243,7 +286,13 @@ async function runDailyUnverifiedCheck(client) {
         .setFooter({ text: '大夥的樹洞｜系統自動通知' });
 
       const dmSent = await safeSendDM(freshMember, { embeds: [reminderEmbed] });
-      remindedCount++;
+
+      warnedMembers.push({
+        id: freshMember.id,
+        tag: freshMember.user.tag,
+        joinedAtMs: joinedMs,
+        dmSent
+      });
 
       await trackingCol.doc(freshMember.id).set(
         sanitizeData({
@@ -265,19 +314,24 @@ async function runDailyUnverifiedCheck(client) {
     }
   }
 
-  // 4. 記錄今日已完成巡檢
+  // 4. 若今日有發出第 6 天預警，同步發送「🚨 即將踢出預警」通報至管理員頻道
+  if (warnedMembers.length > 0) {
+    await sendAdminWarningReport(guild, warnedMembers);
+  }
+
+  // 5. 記錄今日已完成巡檢
   await configRef.set(
     sanitizeData({
       enabledAtMs,
       lastRunDate: todayStr,
       lastRunAt: admin.firestore.FieldValue.serverTimestamp(),
-      lastRemindedCount: remindedCount,
+      lastRemindedCount: warnedMembers.length,
       lastRemovedCount: removedCount
     }),
     { merge: true }
   ).catch(() => {});
 
-  console.log(`✅ [自動整理排程] ${todayStr} 00:00 巡檢完成｜發送第 6 天提醒：${remindedCount} 人｜第 7 天移出：${removedCount} 人`);
+  console.log(`✅ [自動整理排程] ${todayStr} 00:00 巡檢完成｜發送第 6 天預警：${warnedMembers.length} 人｜第 7 天移出：${removedCount} 人`);
 }
 
 /**
