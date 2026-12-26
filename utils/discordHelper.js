@@ -1,4 +1,4 @@
-//
+//utils/discordHelper.js
 const { recordDmBlocked, clearDmBlocked } = require('../handlers/dmBlockedHandler');
 
 /**
