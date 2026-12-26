@@ -30,14 +30,15 @@ module.exports = {
       // 1. 優先發送歡迎與驗證提醒私訊
       const welcomeEmbed = new EmbedBuilder()
         .setColor(0x58D68D)
-        .setTitle('🌿 歡迎加入【大夥的樹洞】！'.substring(0, LIMITS.TITLE_MAX))
+        .setTitle('🌿 歡迎加入【大夥的樹洞】！'.substring(0, LIMITS.TITLE_MAX || 256))
         .setDescription([
           `嗨 <@${member.id}>，歡迎來到樹洞！`,
           '',
           '為了維護大家的聊天與組隊環境，記得抽空到驗證頻道完成身分組領取。',
           '只要勾選一項想接收的通知，就可以取得「已驗證」身分組。',
           '',
-          '提醒一下，如果加入滿一週仍未完成驗證，系統會依照伺服器規則協助移出帳號喔！',
+          '小提醒：如果加入滿一週仍未完成驗證，系統會依照伺服器規則協助移出帳號。',
+          '平時若不想被打擾，取消勾選不想收的突襲王通知即可，**請勿關閉本伺服器的私人訊息**，以免漏掉組隊與公告通知喔！',
           '',
           `👉 **[前往驗證頻道](${verifyChannelUrl})**`,
           '',
@@ -45,7 +46,7 @@ module.exports = {
         ].join('\n'))
         .setFooter({ text: '大夥的樹洞｜系統自動通知' });
 
-      const dmSent = await safeSendDM(member, { embeds: [welcomeEmbed] });
+      const dmSent = await safeSendDM(member, { embeds: [welcomeEmbed] }, { source: '新人入群歡迎' });
       let fallbackChannelId = '';
       let fallbackMessageId = '';
 
@@ -57,8 +58,10 @@ module.exports = {
         if (verifyChannel && verifyChannel.isTextBased()) {
           const fallbackMsg = await verifyChannel.send({
             content: [
-              `嗨 <@${member.id}>，歡迎加入樹洞！因為你的私人訊息目前為關閉狀態，系統在這裡提醒一下～`,
-              '請抽空在上方面板勾選任一通知，即可取得「已驗證」身分組（加入滿一週未驗證系統會自動整理移出帳號，完成驗證後此則提醒會自動刪除）。'
+              `嗨 <@${member.id}>，歡迎加入樹洞！系統偵測到你目前的私人訊息為關閉狀態，所以在這裡提醒你～`,
+              '1. 請在上方面板勾選任一通知，即可取得「已驗證」身分組（加入滿一週未驗證系統會自動整理移出帳號）。',
+              '2. 請記得開啟**「大夥的樹洞」本伺服器的私人訊息**（進入伺服器名稱選單 / 右鍵伺服器圖示 → 隱私設定 → 開啟私人訊息），才收得到組隊點名與重要通知；不想收特定王的通知，取消勾選該身分組即可，不用關私訊喔！',
+              '開啟後可輸入 `/測試私訊` 確認恢復（完成驗證後此則提醒會自動刪除）。'
             ].join('\n')
           }).catch(err => {
             console.warn(`⚠️ [新人加入備援提醒失敗] (${member.user.tag}): ${err.message}`);
