@@ -22,20 +22,24 @@ if (typeof net.setDefaultAutoSelectFamily === 'function') {
  * ----------------------------------------------------------------------------
  * 【二、 專案目錄與模組職責】
  * - index.js                          : 總機入口（IPv4 優先、Firebase 單例初始化、Express 保活、
- *                                       全域錯誤攔截、連線看門狗、每日凌晨排程與動態載入模組）。
+ *                                       全域錯誤攔截、連線看門狗、自動排程與動態載入模組）。
  * - config/bossRoles.js               : 【獨立設定檔】突襲王通知身分組清單（新增/修改王只需改這支）。
  * - config/constants.js               : 系統通用常數、已驗證身分組 ID (`1575876351154462750`) 與上限設定。
  * - events/ready.js                   : 機器人上線時清除舊全域指令、同步伺服器 Slash 指令並預熱成員快取。
  * - events/interactionCreate.js       : 終極互動路由器，統一派發指令、按鈕、下拉選單與 Modal 表單。
  * - events/messageCreate.js           : 處理「回覆字卡點名」、「貼上樣式自動開團」與全伺服器 `@` 自動私訊。
+ * - events/guildMemberAdd.js          : 新人加入提醒（私訊優先，失敗時改於驗證頻道提示並引導開啟私訊）。
+ * - events/guildMemberUpdate.js       : 成員取得已驗證身分組後，自動刪除驗證頻道的備援提醒訊息。
  * - commands/setupBossPanel.js        : `/發送通知面板`（管理員建立常駐的突襲王通知領取面板）。
  * - commands/createRaid.js            : `/開團`（彈出乾淨表單建立報團面板）。
  * - commands/remindVerify.js          : `/提醒驗證`（管理員自由輸入提示訊息，私訊所有未驗證成員）。
+ * - commands/testDm.js                : `/測試私訊`（團員自查是否開啟本伺服器私訊，成功即自動移出關閉名單）。
  * - handlers/bossRoleHandler.js       : 處理突襲王通知身分組領取、自動補發「已驗證」身分組與退訂同步。
  * - handlers/raidHandler.js           : 處理報團面板渲染、備取審核打勾、回覆點名、樣式轉字卡與時間異動通知。
  * - handlers/verifyRemindHandler.js   : 篩選未持有「已驗證」身分組成員、群發私訊提醒並寫入 Firestore 紀錄。
- * - handlers/unverifiedCleanupHandler.js : 每日台灣時間 00:00 自動巡檢（第 6 天提醒、第 7 天移出並附重返連結）。
- * - utils/discordHelper.js            : 跨頻道與私訊 DM Fallback 成員解析、安全私訊與休眠節流工具。
+ * - handlers/unverifiedCleanupHandler.js : 每日台灣時間 00:00 自動巡檢（第 6 天提醒＋管理員預警、第 7 天移出並附重返連結）。
+ * - handlers/dmBlockedHandler.js      : 被動攔截私訊 50007 失敗紀錄，每週二 08:00 彙整通報管理員頻道。
+ * - utils/discordHelper.js            : 跨頻道與私訊 DM Fallback 成員解析、安全私訊（含 50007 攔截）與節流工具。
  * - utils/firestoreHelper.js          : 寫入資料庫前遞迴過濾 null 與 undefined，並提供小寫鍵值去重。
  *
  * ----------------------------------------------------------------------------
@@ -61,6 +65,7 @@ const {
   Events
 } = require('discord.js');
 const { startUnverifiedCleanupScheduler } = require('./handlers/unverifiedCleanupHandler');
+const { startDmBlockedReportScheduler } = require('./handlers/dmBlockedHandler');
 
 // 1. 檢查必要環境變數
 const requiredEnv = ['DISCORD_TOKEN', 'CLIENT_ID', 'GUILD_ID', 'FIREBASE_SERVICE_ACCOUNT'];
@@ -196,6 +201,8 @@ client.once(Events.ClientReady, () => {
   clearTimeout(loginWatchdog);
   // 啟動每日台灣時間凌晨 00:00 未驗證成員自動巡檢排程
   startUnverifiedCleanupScheduler(client);
+  // 啟動每週二台灣時間 08:00 關閉私訊清單彙整排程
+  startDmBlockedReportScheduler(client);
 });
 
 client.login(process.env.DISCORD_TOKEN).catch(err => {
